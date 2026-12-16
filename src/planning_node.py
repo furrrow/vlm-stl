@@ -1,5 +1,5 @@
 # This file contains a ROS node implementing our VLM-STL planner
-
+# 08/26 updates now connects odometry, perception, planning, control, and RTA feed output
 # !/usr/bin/env python3
 
 import rclpy
@@ -9,35 +9,48 @@ from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 import math
 import numpy as np
 import os
+from pathlib import Path
 
 import cv2
 from cv_bridge import CvBridge, CvBridgeError
-# from matplotlib import pyplot as plt
 
-# Message types
-from std_msgs.msg import Float32, Float32MultiArray, UInt32
-from geometry_msgs.msg import Twist, PointStamped,Point, PoseArray, PoseStamped, Quaternion, Pose
+from geometry_msgs.msg import Twist, PointStamped, Point, PoseArray, PoseStamped, Quaternion, Pose
 from nav_msgs.msg import OccupancyGrid, Odometry, GridCells
-from sensor_msgs.msg import LaserScan, CompressedImage, NavSatFix
-from sensor_msgs.msg import Image
-from cv_bridge import CvBridge
+from sensor_msgs.msg import LaserScan, CompressedImage, NavSatFix, Image
 import torch
-# import nevergrad as ng
 
 import copy
 import time
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 
-# import utm
-
 from concurrent.futures import ProcessPoolExecutor
 from scipy.spatial import KDTree
 from threading import Condition, Lock
 
-from utils.odometry_utils import *
+try:
+    from utils.odometry_utils import *
+    from perception import PerceptionModule
+    from robot_state import Pose2D, RobotState, Velocity2D, observation_from_perception
+    from rrt_planner import RRTPlanner
+    from utils.image_utils import load_calibration
+except ImportError:
+    from .utils.odometry_utils import *
+    from .perception import PerceptionModule
+    from .robot_state import Pose2D, RobotState, Velocity2D, observation_from_perception
+    from .rrt_planner import RRTPlanner
+    from .utils.image_utils import load_calibration
+import matplotlib.pyplot as plt
 
-from perception import PerceptionModule
+try:
+    from offline_demo import get_synthetic_costmap
+    from planner_config import load_planner_config
+except ImportError:
+    from .offline_demo import get_synthetic_costmap
+    from .planner_config import load_planner_config
+
+import argparse
+
 
 class ControlLawSettings:
     # (self, K1=1.2, K2=1, BETA=0.4, LAMBDA=2, V_MAX=0.8, V_MIN=0.0, R_THRESH=0.05):
@@ -50,11 +63,6 @@ class ControlLawSettings:
         self.m_V_MIN = V_MIN
         self.m_R_THRESH = R_THRESH
 
-class EgoPolar:
-    def __init__(self, r=0.0, delta=0.0, theta=0.0):
-        self.r = r
-        self.delta = delta
-        self.theta = theta
 
 class ControlLaw:
     def __init__(self, settings=ControlLawSettings()):
@@ -96,6 +104,9 @@ class ControlLaw:
     def convert_to_egopolar(self, current_state, current_goal_pose):
         """
         Converts a goal position from Cartesian coordinates (in the odom frame) to egocentric polar coordinates (in the robot's frame).
+        ego: from the perspective of the robot (self)
+        polar: using polar coordinates like distance/radius and angle/heading
+        
 
         Inputs:
         current_state: The current position and orientation of the robot in the world frame (as a list [x, y, yaw]).
@@ -216,9 +227,13 @@ class ControlLaw:
 
 class VLM_STL_Planner(Node):
 
-    def __init__(self):
+    def __init__(self, config=None, offline=False, goal_radius=None, goal_theta=None, goal_delta=None):
 
         super().__init__('VLM_STL_planner') 
+
+        config = config or load_planner_config()
+        planning_config = config["planning_node"]
+        perception_config = config["perception_node"]
 
         self.qos_profile  = QoSProfile(
                                         reliability=QoSReliabilityPolicy.BEST_EFFORT,
@@ -250,7 +265,7 @@ class VLM_STL_Planner(Node):
         self.sub_odom = self.create_subscription(Odometry, '/odom_lidar', self.assignOdomCoords,self.qos_profile)
         # self.scan_subscriber = self.create_subscription(LaserScan,'/scan', self.scan_callback, self.qos_profile)
 
-        # self.sub_odom = self.create_subscription(Odometry, '/odom', self.assignOdomCoords,self.qos_profile)
+        self.sub_odom = self.create_subscription(Odometry, '/odom', self.assignOdomCoords,self.qos_profile)
         # self.sub_cost_map = self.create_subscription(GridCells, '/costmap_translator/obstacles', self.config.occupancy_map_callback,self.qos_profile)
 
         self.subscription = self.create_subscription(Image,'/camera/color/image_raw', self.image_callback, 10)
@@ -259,11 +274,8 @@ class VLM_STL_Planner(Node):
         self.behav_costmap_publisher = self.create_publisher(Image, '/behav_costmap', 10)
         self.traj_image_pub = self.create_publisher(Image, '/traj_marked_image', 10)
 
-        choice = input("Publish to Robot Motors ? 1 or 0: ")
-        
-        if(int(choice) == 1):
+        if planning_config.get("publish_motors", False):
             self.pub = self.create_publisher(Twist, '/mcu/command/manual_twist', 10)
-            # self.pub = self.create_publisher(Twist, '/cmd_vel', 10)
             print("Publishing to cmd_vel")
         else:
             self.pub = self.create_publisher(Twist, "/dont_publish", 1)
@@ -300,10 +312,20 @@ class VLM_STL_Planner(Node):
         self.final_goal_pose = Pose()
 
         print("torch.cuda.is_available()",torch.cuda.is_available())
-        # Taking three float inputs from the user
-        self.goal_radius = float(input("Enter the goal distance r (meters) : "))
-        self.goal_theta = float(input("Enter the goal heading angle theta (degrees, left +ve) : "))
-        self.goal_delta = float(input("Enter the goal pose angle (degrees) : "))
+        if goal_radius is None:
+            current = np.asarray(planning_config["curr_loc"], dtype=float)
+            goal = np.asarray(planning_config["goal_loc"], dtype=float)
+            goal_radius = float(np.linalg.norm(goal - current))
+        if goal_theta is None:
+            current = np.asarray(planning_config["curr_loc"], dtype=float)
+            goal = np.asarray(planning_config["goal_loc"], dtype=float)
+            goal_theta = float(np.degrees(np.arctan2(goal[1] - current[1], goal[0] - current[0])))
+        if goal_delta is None:
+            goal_delta = float(planning_config.get("goal_delta", 0.0))
+        
+        self.goal_radius = goal_radius
+        self.goal_theta = goal_theta
+        self.goal_delta = goal_delta
 
         self.velocityGain = 1.0
 
@@ -339,26 +361,41 @@ class VLM_STL_Planner(Node):
         self.img_h, self.img_w = None, None
         
         # self.prompts = ["Stop_Gesture", "Pavement", "Grass"]  # Prompts for segmentation
-        self.prompts = ["Road", "Sidewalk", "Stop sign", "Building", "Grass"]
+        self.prompts = list(perception_config["class_names"])
+        self.class_costs = list(perception_config["class_costs"])
         
         # Flag to control output publishing
-        self.publish_outputs = False
+        self.publish_outputs = bool(planning_config.get("publish_outputs", True))
         self.obstacle_dists = None
 
         #traj projection params
-        self.Projection_Matrix = [[910.7625732421875, 0.0, 643.8300781250, 0.0],[0.0,910.8343505859375,373.2903137207031,0.0],[0.0, 0.0, 1.0, 0.0]] # realsense lidar camera L515
+        # TODO: make a ros param
+        self.config_file = str(Path(__file__).resolve().parents[1] / "config" / "tf.json")
+        self.intrinsic_matrix, self.dist, self.T_cam_from_base = load_calibration(self.config_file)
 
         # self.Projection_Matrix = [[607.175048828125, 0.0, 322.55340576171875, 0.0], [0.0, 607.222900390625, 248.86021423339844, 0.0], [0.0, 0.0, 1.0, 0.0]] # realsense lidar camera L515
-
-        self.camera_height = 0.59 #1.01 #height of the camera w.r.t. the robot's base/ground level
-        self.camera_tilt_angle = 0 # in degrees, downward is negative
-        self.camera_offset_x = 0 #0.46
-        self.camera_offset_y = 0 #0.065 #camera y axis offset in meters
         
         self.gt_depth_image = None
-        self.perception_module = PerceptionModule(self.Projection_Matrix, self.camera_offset_x, self.camera_offset_y, 
-                                                  self.camera_height, self.camera_tilt_angle, segmentation_classes=self.prompts, 
-                                                  segmentation_model = "clipseg", planar_costmap_scale=0.1, logger=self.get_logger())
+        if offline:
+            self.perception_module = PerceptionModule.test_instance(self.prompts, self.class_costs)
+        else:
+            self.perception_module = PerceptionModule(
+                self.intrinsic_matrix,
+                self.T_cam_from_base,
+                segmentation_classes=self.prompts,
+                class_costs=self.class_costs,
+                segmentation_model=perception_config.get("segmentation_model", "clipseg"),
+                depth_model=perception_config.get("depth_model", "depth_anything"),
+                planar_costmap_scale=1,
+                logger=self.get_logger(),
+            )
+        self.robot_state = RobotState() # added these integration objects
+        self.route_planner = RRTPlanner()
+        self.active_route = None  # Controller route belongs to this coordinator.
+        self.current_observation = None
+        self.rta_feed_path = "feed.csv" #this is what I'm assuming will be fed into the rta
+        self.last_plan_time = 0.0
+        self.plan_period = 1.0
 
     def wait_for_odom(self):
         # Wait for the odom message
@@ -395,23 +432,67 @@ class VLM_STL_Planner(Node):
                 print("--- Goal Reached !! ---")
 
             else:
-                # TODO: change to reflect new planning loop
-                self.generate_trajectory()
-                
-                # new_coords, new_vMax = self.find_intermediate_goal_params()
+                # New updates from 08/26 below! (previously had commented out planning code)
+                self.update_route_plan() # call RRTPlanner.plan() and save the returned Route
+                self.update_velocity_from_route() # pick a waypoint from the route, use existing controller to generate a velocity 
 
-                # cmd_vel = self.control_law._get_velocity_command(new_coords, k1 = self.settings.m_K1, k2 = self.settings.m_K2, vMax= new_vMax)
-                # self.speed.linear.x = cmd_vel.linear.x
-                # self.speed.angular.z = cmd_vel.angular.z
-
+            self.robot_state.update_velocity(Velocity2D(self.speed.linear.x, self.speed.angular.z)) # update the velocity back to the RobotState
+            self.append_rta_feed() # adds a new row to rta_feed.csv
             # print("Published velocities (v,w) : ",self.speed.linear.x,self.speed.angular.z)
             self.pub.publish(self.speed)
         else:
             print(" -- Waiting for odom to intialize -- ")
+            time.sleep(1)
 
         loop_end_time = time.time()
         tot_inference_time = loop_end_time - loop_start_time
         print("--- Total inference rate per cycle ---", (1/tot_inference_time))
+
+    def update_route_plan(self):
+        now = time.time()
+        if self.active_route is not None and now - self.last_plan_time < self.plan_period:
+            return
+        try:
+            route = self.route_planner.plan(self.robot_state, self.current_observation)
+            self.active_route = route
+            self.last_plan_time = now
+        except ValueError as e:
+            self.get_logger().warn(f"Skipping route plan: {str(e)}")
+        except Exception as e:
+            self.get_logger().error(f"Route planning failed: {str(e)}")
+
+    def update_velocity_from_route(self):
+        route = self.active_route
+        if route is None or route.is_empty:
+            self.speed.linear.x = 0.0
+            self.speed.angular.z = 0.0
+            return
+        waypoint = self.next_route_waypoint(route.waypoints)
+        if waypoint is None:
+            self.speed.linear.x = 0.0
+            self.speed.angular.z = 0.0
+            return
+        goal = Pose()
+        goal.position.x = float(waypoint[0])
+        goal.position.y = float(waypoint[1])
+        goal.position.z = 0.0
+        goal.orientation.w = 1.0
+        state = np.array([self.x, self.y, self.th])
+        cmd_vel = self.control_law.get_velocity_command(state, goal, self.settings.m_V_MAX)
+        self.speed.linear.x = cmd_vel.linear.x
+        self.speed.angular.z = cmd_vel.angular.z
+
+    def next_route_waypoint(self, waypoints):
+        for waypoint in waypoints:
+            if math.hypot(waypoint[0] - self.x, waypoint[1] - self.y) > self.WAYPOINT_THRESH:
+                return waypoint
+        return waypoints[-1] if waypoints else None
+
+    def append_rta_feed(self):
+        try:
+            self.robot_state.append_rta_feed(self.rta_feed_path)
+        except Exception as e:
+            self.get_logger().warn(f"Unable to append RTA feed: {str(e)}")
 
     # TODO: Modify to 
     def sim_trajectory(self, r, delta, theta, vMax, time_horizon):
@@ -552,6 +633,7 @@ class VLM_STL_Planner(Node):
         (roll,pitch,theta) = euler_from_quaternion ([rot_q.x,rot_q.y,rot_q.z,rot_q.w]) #uses the code in config class
 
         self.th = theta
+        self.robot_state.update_pose(Pose2D(self.x, self.y, self.th), timestamp=time.time())
 
         if self.received_final_goal_odom:
             self.current_to_goal_dist = np.sqrt((self.goalX - self.x) ** 2 + (self.goalY - self.y) ** 2)
@@ -583,28 +665,11 @@ class VLM_STL_Planner(Node):
         else:
             pass
 
-    # def get_distances_to_obstacles(self, trajectory, obstacles_odom):
-    #     distances_to_obstacles = []
-        
-    #     # Handle case where no obstacles are detected
-    #     if not obstacles_odom:
-    #         self.get_logger().info("No obstacles detected within the sensing range.")
-    #         return [1.0] * len(trajectory)  # Assume all distances are safe, normalized to 1.0
-
-    #     for state in trajectory:
-    #         x, y, _ = state  # Unpack the state
-    #         min_distance = float('inf')
-    #         for obs_x, obs_y in obstacles_odom:
-    #             distance = math.sqrt((obs_x - x) ** 2 + (obs_y - y) ** 2)
-    #             if distance < min_distance:
-    #                 min_distance = distance
-    #         # Normalize by the sensing range
-    #         normalized_distance = min(min_distance / self.sensing_range, 1.0)  # Cap the value at 1.0
-    #         distances_to_obstacles.append(normalized_distance)
-        
-    #     return distances_to_obstacles
+    def create_robot_state_observation(self):
+        self.current_observation = observation_from_perception(time.time(), self.perception_module)
+        self.robot_state.update_observation(self.current_observation)
     
-    def image_callback(self, msg):
+    def image_callback(self, msg, save_path=None):
         try:
             # Convert the ROS image message to OpenCV format and extract dimensions
             cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
@@ -614,19 +679,28 @@ class VLM_STL_Planner(Node):
             if self.gt_depth_image is not None:
                 self.perception_module.process_image(cv_image, depth_gt=self.gt_depth_image)
             else:
-                self.perception_module.process_image(cv_image)            
+                self.perception_module.process_image(cv_image)
+
+            self.create_robot_state_observation()  # Update the robot state with the new observation
 
             if self.publish_outputs:
-                image_costmap = self.perception_module.get_image_costmap()
+                image_costmap = self.perception_module.get_image_costmap().astype(np.uint8)
+                image_costmap_scaled = (image_costmap * (255.0 / max(self.class_costs))).astype(np.uint8)  # Scale to 0-255
+        
                 # Apply color mapping for visualization and overlay on the original image
-                combined_cost_map_colored = cv2.applyColorMap(image_costmap, cv2.COLORMAP_JET)
+                combined_cost_map_colored = cv2.applyColorMap(image_costmap_scaled, cv2.COLORMAP_JET)
+                combined_cost_map_colored = cv2.cvtColor(combined_cost_map_colored, cv2.COLOR_BGR2RGB)  # Convert to RGB for consistency
                 overlaid_image = cv2.addWeighted(cv_image, 0.4, combined_cost_map_colored, 0.6, 0)
+
+                if save_path:
+                    cv2.imwrite(save_path, cv2.cvtColor(overlaid_image, cv2.COLOR_RGB2BGR))
+
                 ros_overlaid_image = self.bridge.cv2_to_imgmsg(overlaid_image, encoding='rgb8')
                 self.behav_costmap_publisher.publish(ros_overlaid_image)
 
             # Log the inference time
             end_time2 = time.time()
-            self.get_logger().info(f"CLIPSeg Model Inference Time: {1/(end_time2 - start_time):.4f} seconds")
+            self.get_logger().info(f"CLIPSeg Model Inference Time: {(end_time2 - start_time):.4f} seconds")
 
             self.received_img_once = True
 
@@ -640,23 +714,6 @@ class VLM_STL_Planner(Node):
             self.gt_depth_image = cv_depth_image
         except Exception as e:
             self.get_logger().error(f"Error processing depth image: {str(e)}")
-
-    def occupancy_map_callback(self, msg):
-        self.cost_map = msg
-        if len(self.cost_map.cells) > 0:
-            points = [(cell.x, cell.y) for cell in self.cost_map.cells]
-            self.obs_tree = KDTree(points)
-            # self.b_has_cost_map = True
-
-    def get_obstacle_distance(self):
-        if not self.b_has_cost_map or not self.b_has_odom:
-            return 0
-        _, min_dist = self.find_nearest_neighbor((self.current_pose.position.x, self.current_pose.position.y))
-        return min_dist
-
-    def find_nearest_neighbor(self, point):
-        dist, idx = self.obs_tree.query(point)
-        return self.cost_map.cells[idx], dist
     
     def convert_to_pose_stamped(self, new_coords):
         # Convert the goal coordinates to a PoseStamped message
@@ -697,17 +754,35 @@ class VLM_STL_Planner(Node):
         pose.orientation.w = quaternion[3]
 
         self.final_goal_pose = pose
+        self.robot_state.update_goal(Pose2D(self.goalX, self.goalY, goal_yaw_odom))
 
         print("Goal x,y w.r.t. robot and odom :", (goalX_rob,goalY_rob),(self.goalX,self.goalY))
 
 
 if __name__ == '__main__':
-    
+    arg_parser = argparse.ArgumentParser(description='VLM-STL Planner Node')
+    arg_parser.add_argument('--config', type=str, default=None, help='Path to the YAML configuration file')
+    args = arg_parser.parse_args()
+    config = load_planner_config(args.config)
+    planning_config = config["planning_node"]
     rclpy.init()
+    node = VLM_STL_Planner(config=config, offline=planning_config.get("demo_costmap", False))
 
-    node = VLM_STL_Planner()
-    
     try:
+        image_path = planning_config.get("image_path")
+        save_path = planning_config.get("save_path")
+        if image_path and not planning_config.get("demo_costmap", False):
+            cv_image = cv2.imread(image_path)
+            if cv_image is None:
+                raise FileNotFoundError(f"Error: Could not read image from {image_path}")
+            img_msg = CvBridge().cv2_to_imgmsg(cv_image, encoding='rgb8')
+            if save_path:
+                output_dir = os.path.dirname(save_path)
+                if output_dir:
+                    os.makedirs(output_dir, exist_ok=True)
+            node.image_callback(img_msg, save_path=save_path)
+        if planning_config.get("demo_costmap", False):
+            node.perception_module.assign_test_maps(get_synthetic_costmap())
         node.run()
     except KeyboardInterrupt:
         pass
