@@ -157,3 +157,4 @@ tempCodeRunnerFile.py
 src/output/*
 src/rta/logs/*
 src/rta/plots/*
+/tests/tmp/
