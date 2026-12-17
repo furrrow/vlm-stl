@@ -27,22 +27,21 @@ V0 provides an initial sanity check of the planning pipeline in a controlled, re
 
 ### Setup
 
-The demo uses ROS 2 Humble. On Ubuntu 22.04, the Humble Python extensions require Python 3.10. The project pins Python 3.10 in `.python-version`. From the repository root, sync the project environment with uv.
+From the repository root, create and activate a virtual environment, then install the required dependencies:
 
+**Linux / macOS**
 ```bash
-uv sync
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
-**uv**
-```bash
-uv sync
-```
+
 ### Run the Demo
 
 From the repository root, source the Humble setup and run the demo with uv.
 
 ```bash
-source /opt/ros/humble/setup.bash
-uv run python src/offline_demo.py
+python src/offline_demo.py
 ```
 or 
 ```bash

@@ -129,7 +129,7 @@ def save_top_down_plot(costmap: np.ndarray, result: PlannerResult, output_path: 
 
 
 def run_demo(
-    output_dir: str | Path = "output",
+    output_dir: str,
     config_path: str | Path | None = None,
 ) -> tuple[RobotState, PlannerResult, Path, Path]:
     import rclpy
@@ -252,7 +252,7 @@ def run_demo(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output-dir", default="output")
+    parser.add_argument("--output-dir", default=str(REPO_ROOT / "src" / "output"))
     args = parser.parse_args()
     run_demo(args.output_dir)
 
