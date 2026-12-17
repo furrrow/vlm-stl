@@ -32,11 +32,19 @@ The demo uses ROS 2 Humble. On Ubuntu 22.04, the Humble Python extensions requir
 ```bash
 uv sync
 ```
-
+**uv**
+```bash
+uv sync
+```
 ### Run the Demo
 
 From the repository root, source the Humble setup and run the demo with uv.
 
+```bash
+source /opt/ros/humble/setup.bash
+uv run python src/offline_demo.py
+```
+or 
 ```bash
 source /opt/ros/humble/setup.bash
 uv run python src/offline_demo.py
