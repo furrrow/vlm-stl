@@ -1,4 +1,13 @@
-"""Planner-only offline sanity check on a deterministic synthetic map."""
+"""Run a one-shot route planning and RTA check on a synthetic costmap.
+
+Run `python src/offline_demo.py` from the repository root. Use
+`--output-dir` to override the default output directory, `src/output`.
+
+The demo uses the ROS planner node to build the robot state from simulated
+odometry and the synthetic costmap. It calls the node directly without
+spinning it or waiting for sensor messages. For continuous planning and
+velocity publishing from ROS inputs, run `src/planning_node.py`.
+"""
 
 from __future__ import annotations
 
@@ -35,7 +44,6 @@ SEED = 17
 START = (3.0, 5.0)
 GOAL = (26.0, 25.0)
 GOAL_TOLERANCE_M = 0.75
-
 
 
 def get_synthetic_costmap(name: str = MAP_VERSION) -> np.ndarray:
@@ -132,6 +140,15 @@ def run_demo(
     output_dir: str,
     config_path: str | Path | None = None,
 ) -> tuple[RobotState, PlannerResult, Path, Path]:
+    """Plan one route with fallback disabled using the supplied planner config.
+
+    Validate the route against the costmap and run the RTA checks. RTA
+    violations are printed and the original route is still saved. Raise
+    RuntimeError if the planner produces no route.
+
+    Return the robot state, planner result, JSON trace path, and top-down
+    PNG path. Both files are written to `output_dir`.
+    """
     import rclpy
     from nav_msgs.msg import Odometry
     from planning_node import VLM_STL_Planner
@@ -157,10 +174,10 @@ def run_demo(
         odom.pose.pose.position.x = start[0]
         odom.pose.pose.position.y = start[1]
         odom.pose.pose.orientation.w = 1.0
-        node.assignOdomCoords(odom)
+        node.assignOdomCoords(odom) # sets the pose so the goal can be transformed
         node.goal_to_odom_pose()
         node.received_final_goal_odom = True
-        node.assignOdomCoords(odom)
+        node.assignOdomCoords(odom) # calculates current_to_goal_dist.
         node.create_robot_state_observation()
         robot_state = node.robot_state
 
@@ -178,7 +195,7 @@ def run_demo(
             max_iterations=6000,
             seed=SEED,
         )
-        result = RRTPlanner(settings).plan_result(
+        result : PlannerResult = RRTPlanner(settings).plan_result(
             robot_state,
             allow_fallback=False,
             frame_id=FRAME_ID,
@@ -201,7 +218,7 @@ def run_demo(
             #TODO MAKE SURE THE COSTMAP IS UPDATED BEFORE PASSING THROUGH AGAIN
             grid = GridCostmap(costmap, origin=ORIGIN, resolution=RESOLUTION_M, lethal_cost=LETHAL_COST) #Currently recreating it every time, move to top
             # failures = _run_rta(route_trace, node.perception_module, grid, obj_hardx=10.1, obj_hardy=18.9)
-            failures = _run_rta(route_trace, node.perception_module, grid)
+            failures: list[dict] = _run_rta(route_trace, node.perception_module, grid)
             if not failures:
                 print("RTA Passed")
                 break
