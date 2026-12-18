@@ -59,6 +59,7 @@ class VLM_STL_Planner(Node):
         config = config or load_planner_config()
         planning_config = config["planning_node"]
         perception_config = config["perception_node"]
+        self.offline = offline
 
         self.qos_profile_best = QoSProfile(reliability=QoSReliabilityPolicy.BEST_EFFORT,
                                            history=QoSHistoryPolicy.KEEP_LAST,
@@ -74,24 +75,31 @@ class VLM_STL_Planner(Node):
         self.odom_condition = Condition()
         self.odom_msg = None
 
-        self.sub_odom = self.create_subscription(Odometry, '/odom_lidar', self.assignOdomCoords, self.qos_profile_best)
+        odom_topic = planning_config.get("odom_topic", "/odom_lidar")
+        image_topic = planning_config.get("image_topic", "/camera/color/image_raw")
+        depth_image_topic = planning_config.get("depth_image_topic", "/camera/depth/image_raw")
+        print(f"Planner input topics (odometry={odom_topic}, RGB={image_topic}, depth={depth_image_topic})")
+        self.sub_odom = self.create_subscription(Odometry, odom_topic, self.assignOdomCoords, self.qos_profile_best)
         # self.scan_subscriber = self.create_subscription(LaserScan,'/scan', self.scan_callback, self.qos_profile)
 
         # self.sub_odom = self.create_subscription(Odometry, '/odom', self.assignOdomCoords, self.qos_profile_best)
         # self.sub_cost_map = self.create_subscription(GridCells, '/costmap_translator/obstacles', self.config.occupancy_map_callback,self.qos_profile)
 
-        self.subscription = self.create_subscription(Image,'/camera/color/image_raw', self.image_callback, 10)
-        self.depth_subscription = self.create_subscription(Image,'/camera/depth/image_raw', self.depth_image_callback, 10)
+        image_type = CompressedImage if "compressed" in image_topic.lower() else Image
+        depth_image_type = CompressedImage if "compressed" in depth_image_topic.lower() else Image
+        self.subscription = self.create_subscription(
+            image_type, image_topic, self.image_callback, self.qos_profile_best
+        )
+        self.depth_subscription = self.create_subscription(
+            depth_image_type, depth_image_topic, self.depth_image_callback, self.qos_profile_best
+        )
         # Publisher for combined overlaid image
         self.behav_costmap_publisher = self.create_publisher(Image, '/behav_costmap', 10)
         self.traj_image_pub = self.create_publisher(Image, '/traj_marked_image', 10)
 
-        if planning_config.get("publish_motors", False):
-            self.pub = self.create_publisher(Twist, '/mcu/command/manual_twist', 10)
-            print("Publishing to cmd_vel")
-        else:
-            self.pub = self.create_publisher(Twist, "/dont_publish", 1)
-            print("Not publishing!")
+        vel_topic = planning_config["vel_topic"]
+        self.pub = self.create_publisher(Twist, vel_topic, 10)
+        print(f"Publishing velocity commands to {vel_topic}")
 
         self.max_speed = 0.8  # [m/s]
 
@@ -123,7 +131,7 @@ class VLM_STL_Planner(Node):
 
         self.final_goal_pose = Pose()
 
-        print("torch.cuda.is_available()",torch.cuda.is_available())
+        # print("torch.cuda.is_available()",torch.cuda.is_available())
         if goal_radius is None:
             current = np.asarray(planning_config["curr_loc"], dtype=float)
             goal = np.asarray(planning_config["goal_loc"], dtype=float)
@@ -169,6 +177,7 @@ class VLM_STL_Planner(Node):
         # Behav image costmap params
         # Initialize a CvBridge to convert ROS images to OpenCV images
         self.received_img_once = False
+        self.completed_inferences = 0
         self.bridge = CvBridge()
         self.img_h, self.img_w = None, None
         
@@ -223,19 +232,37 @@ class VLM_STL_Planner(Node):
         
     def run(self):
         """ROS spin loop adapted from BehAV."""
-        # self.wait_for_odom()
-        self.wait_for_img()
-        self.get_logger().info("Odom message received, starting main loop.")
+        self.get_logger().info("wait_for_odom...")
+        self.wait_for_odom()
+        self.get_logger().info("odom received")
 
+        self.get_logger().info("wait_for_img...")
+        self.wait_for_img()
+        self.get_logger().info("img received")
+
+        self.get_logger().info("Starting main loop.")
+
+        window_start = time.monotonic()
+        window_iterations = 0
+        self.completed_inferences = 0
         while rclpy.ok():
             rclpy.spin_once(self, timeout_sec=0)  # Process incoming messages
             self.main_loop()
+            window_iterations += 1
+            now = time.monotonic()
+            elapsed = now - window_start
+            if elapsed >= 1.0:
+                self.get_logger().info(
+                    f"Planner loop: {window_iterations / elapsed:.1f} Hz, "
+                    f"image inference: {self.completed_inferences / elapsed:.1f} Hz"
+                )
+                window_start = now
+                window_iterations = 0
+                self.completed_inferences = 0
 
     def main_loop(self):
         """Readiness, goal-stop, and publish logic adapted from BehAV."""
 
-        loop_start_time = time.time()
-        
         if self.received_odom_once and not self.received_final_goal_odom:
             self.goal_to_odom_pose()
             self.received_final_goal_odom = True
@@ -259,10 +286,6 @@ class VLM_STL_Planner(Node):
         else:
             print(" -- Waiting for odom to intialize -- ")
             time.sleep(1)
-
-        loop_end_time = time.time()
-        tot_inference_time = loop_end_time - loop_start_time
-        print("--- Total inference rate per cycle ---", (1/tot_inference_time))
 
     def update_route_plan(self):
         now = time.time()
@@ -498,14 +521,21 @@ class VLM_STL_Planner(Node):
         """ROS image conversion and overlay publishing adapted from BehAV."""
         try:
             # Convert the ROS image message to OpenCV format and extract dimensions
-            cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
-            
-            start_time = time.time()
+            if isinstance(msg, CompressedImage):
+                cv_image = self.bridge.compressed_imgmsg_to_cv2(msg, desired_encoding='rgb8')
+            else:
+                cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
+
+            if self.offline:
+                self.create_robot_state_observation()
+                self.received_img_once = True
+                return
             
             if self.gt_depth_image is not None:
                 self.perception_module.process_image(cv_image, depth_gt=self.gt_depth_image)
             else:
                 self.perception_module.process_image(cv_image)
+            self.completed_inferences += 1
 
             self.create_robot_state_observation()  # Update the robot state with the new observation
 
@@ -524,10 +554,6 @@ class VLM_STL_Planner(Node):
                 ros_overlaid_image = self.bridge.cv2_to_imgmsg(overlaid_image, encoding='rgb8')
                 self.behav_costmap_publisher.publish(ros_overlaid_image)
 
-            # Log the inference time
-            end_time2 = time.time()
-            self.get_logger().info(f"CLIPSeg Model Inference Time: {(end_time2 - start_time):.4f} seconds")
-
             self.received_img_once = True
 
         except Exception as e:
@@ -536,8 +562,10 @@ class VLM_STL_Planner(Node):
     def depth_image_callback(self, msg):
         try:
             # Convert the ROS depth image message to OpenCV format
-            cv_depth_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
-            self.gt_depth_image = cv_depth_image
+            if isinstance(msg, CompressedImage):
+                self.gt_depth_image = self.bridge.compressed_imgmsg_to_cv2(msg, desired_encoding='passthrough')
+            else:
+                self.gt_depth_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
         except Exception as e:
             self.get_logger().error(f"Error processing depth image: {str(e)}")
     
@@ -590,7 +618,7 @@ class VLM_STL_Planner(Node):
 
 if __name__ == '__main__':
     arg_parser = argparse.ArgumentParser(description='VLM-STL Planner Node')
-    arg_parser.add_argument('--config', type=str, default=None, help='Path to the YAML configuration file')
+    arg_parser.add_argument('--config', type=str, default="../config/sim_test.yaml", help='Path to the YAML configuration file')
     args = arg_parser.parse_args()
     config = load_planner_config(args.config)
     planning_config = config["planning_node"]
@@ -611,7 +639,7 @@ if __name__ == '__main__':
                     os.makedirs(output_dir, exist_ok=True)
             node.image_callback(img_msg, save_path=save_path)
         if planning_config.get("demo_costmap", False):
-            node.perception_module.assign_test_maps(get_synthetic_costmap())
+            node.perception_module.assign_test_maps(get_synthetic_costmap(), node.class_costs)
         node.run()
     except KeyboardInterrupt:
         pass
