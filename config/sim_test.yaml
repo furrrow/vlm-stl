@@ -1,5 +1,5 @@
 planning_node: 
-  demo_costmap: true
+  demo_costmap: false
   odom_topic: "/isaacsim/odom"
   image_topic: "/isaacsim/camera/front/image_raw/compressed"
   depth_image_topic: "/isaacsim/camera/front/depth/image_raw"

@@ -629,6 +629,7 @@ if __name__ == '__main__':
         image_path = planning_config.get("image_path")
         save_path = planning_config.get("save_path")
         if image_path and not planning_config.get("demo_costmap", False):
+            print(f"image_path: {image_path}, demo_costmap: {planning_config.get('demo_costmap')}")
             cv_image = cv2.imread(image_path)
             if cv_image is None:
                 raise FileNotFoundError(f"Error: Could not read image from {image_path}")
@@ -639,8 +640,10 @@ if __name__ == '__main__':
                     os.makedirs(output_dir, exist_ok=True)
             node.image_callback(img_msg, save_path=save_path)
         if planning_config.get("demo_costmap", False):
+            print(f"demo_costmap: {planning_config.get('demo_costmap')}")
             node.perception_module.assign_test_maps(get_synthetic_costmap(), node.class_costs)
         node.run()
+
     except KeyboardInterrupt:
         pass
     finally:
